@@ -330,6 +330,116 @@ class OfflineCaptureTest(unittest.TestCase):
                 ]
                 self.assertEqual(ids, list(range(total)))
 
+    def test_single_process_main_runs_without_distributed_init_and_uses_cache_dir(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        from datasets import Dataset
+
+        from scripts import prepare_hidden_states as phs
+        from specforge.utils import print_args_with_dots, print_on_rank0
+
+        # Non-distributed helpers must work without torch.distributed initialized.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print_args_with_dots(SimpleNamespace(foo="bar", count=1))
+        self.assertIn("foo", buf.getvalue())
+        print_on_rank0("non-distributed rank0 check")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data_path = root / "data.jsonl"
+            data_path.write_text(
+                json.dumps(
+                    {
+                        "conversations": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "hello"},
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            cache_dir = root / "custom-cache"
+            output_dir = root / "out"
+            draft_cfg = SimpleNamespace(vocab_size=16, draft_vocab_size=16)
+            plan = phs.OfflineCapturePlan(
+                strategy="dflash",
+                draft_config=draft_cfg,
+                capture_method="dflash",
+                capture_layers=(1, 3),
+                layout=self.client("dflash").layout,
+                loss_mask_filter=None,
+            )
+            fake_processed = Dataset.from_dict(
+                {
+                    "input_ids": [[1, 2, 3]],
+                    "attention_mask": [[1, 1, 1]],
+                    "loss_mask": [[0, 1, 1]],
+                }
+            )
+            fake_processed.set_format(type="torch")
+            captured_hf_cache_dirs = []
+            orig_from_generator = Dataset.from_generator
+
+            def record_from_generator(*args, **kwargs):
+                captured_hf_cache_dirs.append(kwargs.get("cache_dir"))
+                return orig_from_generator(*args, **kwargs)
+
+            argv = [
+                "prepare_hidden_states.py",
+                "--draft",
+                "unused.yaml",
+                "--target-model-path",
+                "target",
+                "--data-path",
+                str(data_path),
+                "--output-path",
+                str(output_dir),
+                "--cache-dir",
+                str(cache_dir),
+                "--server-urls",
+                "http://capture",
+                "--batch-size",
+                "1",
+                "--num-workers",
+                "0",
+                "--num-io-threads",
+                "1",
+                "--build-dataset-num-proc",
+                "1",
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.dict(os.environ, {"WORLD_SIZE": "1"}, clear=False),
+                mock.patch(
+                    "specforge.checkpoint.resolve.read_target_config",
+                    return_value={"hidden_size": 4, "vocab_size": 16},
+                ),
+                mock.patch.object(
+                    phs, "resolve_offline_capture_plan", return_value=plan
+                ),
+                mock.patch("specforge.config.draft.codec.encode_config", return_value={}),
+                mock.patch.object(
+                    phs.Dataset, "from_generator", side_effect=record_from_generator
+                ),
+                mock.patch.object(phs, "load_tokenizer", return_value=object()),
+                mock.patch.object(
+                    phs, "build_eagle3_dataset", return_value=fake_processed
+                ),
+                mock.patch.object(
+                    phs, "build_capture_client", return_value=self.client("dflash")
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                phs.main()
+
+            self.assertEqual(
+                captured_hf_cache_dirs, [os.path.join(str(cache_dir), "hf_dataset")]
+            )
+            self.assertTrue((output_dir / "rows_0-2000" / "data_0.ckpt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
